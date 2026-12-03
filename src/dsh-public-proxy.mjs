@@ -17,7 +17,7 @@
  *   DSH_HOME             DSH 主目录（默认 ~/.dsh）
  */
 import http from 'node:http';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual, randomBytes } from 'node:crypto';
 import { readFileSync, appendFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
@@ -66,22 +66,61 @@ function gateCookieValue() {
   return b64url(createHmac('sha256', password).update('dsh-gate-v1').digest());
 }
 
-/** 长期免密 token：由密码派生，改密码即失效。用于「存书签/主屏幕」直达，不依赖 cookie。 */
-function longToken() {
-  const password = readPassword();
-  if (password === '') return null;
-  return b64url(createHmac('sha256', password).update('dsh-gate-token-v1').digest()).slice(0, 32);
+/* ───────── 两把钥匙：页面导航用一次性令牌，接口用短期 cookie ─────────
+ *
+ * 目标（YG 明确要求）：**每一次刷新都必须重新输密码**。
+ * 难点：一个页面要几十个请求（HTML + 静态资源 + /api + WebSocket），
+ *       如果全部要求「一次一密」，页面根本加载不完。
+ *
+ * 所以拆成两条路：
+ *   1. 页面导航（HTML）—— 必须带一次性 nav token，用掉即废。
+ *      登录成功 302 到 `/?s=<token>`，地址栏随后是干净的 `/`；
+ *      刷新时 URL 没有 token → 立刻回登录页。这就是「每次刷新都要密码」。
+ *   2. /api 与 WebSocket —— 用短期 api cookie（12 小时），让已打开的页面持续可用。
+ *      它拿不到页面内容，只能调 RPC。
+ *   3. 静态资源（/assets、favicon、manifest）—— 放行，它们是公开前端代码。
+ */
+
+const NAV_TTL_MS = 120_000;
+const API_COOKIE = 'dsh-key';
+const API_TTL_SECONDS = 12 * 3600;
+const navTokens = new Map();
+
+function mintNavToken() {
+  const token = b64url(randomBytes(24));
+  const now = Date.now();
+  for (const [k, exp] of navTokens) if (exp <= now) navTokens.delete(k);
+  navTokens.set(token, now + NAV_TTL_MS);
+  return token;
 }
 
-/**
- * 统一的 gate cookie 头。同时写 Max-Age 和 Expires：
- * 少数浏览器/WebView 只认 Expires，缺了它就会「每次刷新都重新登录」。
- */
-function gateSetCookie() {
-  const value = gateCookieValue();
+/** 消费一次性 nav token：存在、未过期、且这次是第一次用 → 返回 true。 */
+function consumeNavToken(token) {
+  const exp = navTokens.get(token);
+  if (exp === undefined) return false;
+  navTokens.delete(token);
+  return exp > Date.now();
+}
+
+function apiCookieValue() {
+  const password = readPassword();
+  if (password === '') return null;
+  return b64url(createHmac('sha256', password).update('dsh-api-v1').digest());
+}
+
+function apiSetCookie() {
+  const value = apiCookieValue();
   if (value === null) return null;
-  const expires = new Date(Date.now() + COOKIE_DAYS * 86400000).toUTCString();
-  return `dsh-gate=${value}; Max-Age=${COOKIE_DAYS * 86400}; Expires=${expires}; Path=/; HttpOnly; Secure; SameSite=Lax`;
+  const expires = new Date(Date.now() + API_TTL_SECONDS * 1000).toUTCString();
+  return `${API_COOKIE}=${value}; Max-Age=${API_TTL_SECONDS}; Expires=${expires}; Path=/api; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function apiPassed(req) {
+  const expected = apiCookieValue();
+  if (expected === null) return true;
+  const got = parseCookies(req.headers.cookie).get(API_COOKIE);
+  if (!got || got.length !== expected.length) return false;
+  try { return timingSafeEqual(Buffer.from(got), Buffer.from(expected)); } catch { return false; }
 }
 
 function parseCookies(headerValue) {
@@ -180,15 +219,15 @@ const LOGIN_HTML = (message) => `<!doctype html>
     <div><div class="name">DeepSeek Harness</div><div class="sub">私人实例</div></div>
   </div>
   <h1>输入访问密码</h1>
-  <p>这台机器上的 DSH 只对持有密码的人开放。</p>
+  <p>这台机器上的 DSH 只对持有密码的人开放。<br />每次打开或刷新页面都要重新输入。</p>
   <form method="POST" action="/__gate">
     <label for="p">密码</label>
-    <input id="p" name="password" type="password" autocomplete="current-password"
+    <input id="p" name="password" type="password" autocomplete="off"
            inputmode="text" autofocus required />
     <button type="submit">进入</button>
   </form>
   <div class="err">${message}</div>
-  <div class="foot">输对一次，这台设备 30 天内不用再输</div>
+  <div class="foot">一次性会话 · 刷新即需重新验证</div>
 </div></body></html>`;
 
 function sendLogin(res, status = 401, message = '') {
@@ -252,16 +291,17 @@ async function handleGate(req, res) {
     }
     failures.delete(ip);
     noteSuccess();
-    const target = new URL(req.url ?? '/', 'http://gate.invalid').searchParams.get('next') ?? '/';
-    const safe = target.startsWith('/') && !target.startsWith('//') ? target : '/';
-    res.writeHead(303, {
-      'set-cookie': gateSetCookie(),
-      location: safe,
+    const nav = mintNavToken();
+    const apiCookie = apiSetCookie();
+    const headers = {
+      location: `/?s=${nav}`,
       'cache-control': 'no-store',
       'referrer-policy': 'no-referrer',
-    });
+    };
+    if (apiCookie !== null) headers['set-cookie'] = apiCookie;
+    res.writeHead(303, headers);
     res.end();
-    log(`gate: unlocked ${ip} -> ${safe}`);
+    log(`gate: unlocked ${ip} -> / (one-shot nav token issued)`);
     return true;
   }
 
@@ -320,28 +360,32 @@ const server = http.createServer((req, res) => {
   try { url = new URL(req.url ?? '/', 'http://x'); } catch { url = new URL('/', 'http://x'); }
   const path = url.pathname;
 
-  // 免密直达兜底：?k=<长期 token> -> 种 cookie 并 303 去掉参数。
-  // 给「某些浏览器存不住 cookie」的情况留一条不依赖 cookie 的路（存书签/加主屏即用）。
-  const providedKey = url.searchParams.get('k');
-  const expectedKey = longToken();
-  if (providedKey !== null && expectedKey !== null && providedKey.length === expectedKey.length
-      && timingSafeEqual(Buffer.from(providedKey), Buffer.from(expectedKey))) {
-    url.searchParams.delete('k');
-    const target = url.pathname + url.search;
-    res.writeHead(303, { 'set-cookie': gateSetCookie(), location: target, 'cache-control': 'no-store' });
-    res.end();
-    log(`gate: token unlock -> ${target}`);
-    return;
-  }
-
   if (path === GATE_PATH) { void handleGate(req, res); return; }
-  if (PUBLIC_PATHS.has(path)) { /* 让 PWA manifest 与图标不受密码门影响 */ }
-  else if (!gatePassed(req)) {
-    log(`gate: blocked ${req.method} ${req.url} cookie=${req.headers.cookie ? 'yes' : 'no'}`);
-    if (req.method === 'GET' || req.method === 'HEAD') { sendLogin(res, 401, ''); return; }
-    res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
-    res.end('password required\n');
-    return;
+
+  const isApi = path === '/api' || path.startsWith('/api/');
+  const isStatic = PUBLIC_PATHS.has(path) || path.startsWith('/assets/');
+
+  if (isStatic) {
+    // 公开前端资源，直接放行（不含任何数据）。
+  } else if (isApi) {
+    if (!apiPassed(req)) {
+      log(`gate: 401 api ${req.method} ${req.url}`);
+      res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('password required\n');
+      return;
+    }
+  } else {
+    // 页面导航：只认一次性 nav token，用掉即废 —— 这就是「每次刷新都要输密码」。
+    const nav = url.searchParams.get('s');
+    if (nav === null || !consumeNavToken(nav)) {
+      log(`gate: blocked nav ${req.method} ${req.url} cookie=${req.headers.cookie ? 'yes' : 'no'}`);
+      if (req.method === 'GET' || req.method === 'HEAD') { sendLogin(res, 401, ''); return; }
+      res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('password required\n');
+      return;
+    }
+    url.searchParams.delete('s');
+    req.url = url.pathname + url.search;
   }
 
   let cookieHeader = mintCookie();
@@ -376,7 +420,7 @@ const server = http.createServer((req, res) => {
 });
 
 server.on('upgrade', (req, socket, head) => {
-  if (!gatePassed(req)) { socket.destroy(); return; }
+  if (!apiPassed(req)) { socket.destroy(); return; }
   const headers = upstreamHeaders(req.headers, { cookie: `${req.headers.cookie ?? ''}; ${mintCookie()}`.replace(/^; /u, '') });
   const up = http.request({
     host: UPSTREAM_HOST,
