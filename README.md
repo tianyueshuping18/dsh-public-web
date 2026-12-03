@@ -56,15 +56,34 @@ B 相对 A 的六个真实优势：
 
 ## 密码门
 
-公网地址一旦泄露，谁都能进——所以反代在最前面加了一道密码门：
+公网地址一旦泄露，谁都能进——所以反代在最前面加了一道密码门，**而且是每次刷新都要重新验证的那种**。
 
-- 未登录访问任何路径 → 只返回一个登录页（暗色、单输入框、移动端友好）；
-- `POST /__gate` 校验密码，`timingSafeEqual` 比较；
-- 通过后种 30 天的 `dsh-gate` cookie（HttpOnly + Secure + SameSite=Lax），值 = `HMAC-SHA256(密码, "dsh-gate-v1")`；
-- **改密码 = 立刻让所有已发 cookie 失效**（HMAC 的 key 就是密码本身）；
-- 同一 IP 连错 6 次锁 60 秒；
-- `/manifest.webmanifest` 与 favicon 放行，否则 PWA 装不上；
-- `gate cookie 没通过时 WebSocket 直接拒绝`，不会出现「页面能开、通道能连」的半开状态。
+### 为什么不是「登录一次管 30 天」
+
+一次性会话比长期 cookie 更难被利用：拿到你浏览器 cookie 的人只能拿到一个 12 小时的 API 通道，**拿不到页面本身**。
+页面内容每次都要密码才出得来。
+
+### 三条路分开走
+
+| 请求类型 | 凭什么过 | 生命周期 |
+|---|---|---|
+| **页面导航**（HTML） | 一次性 nav token（`/?s=<token>`） | 用一次即废 |
+| **`/api` 与 WebSocket** | `dsh-key` cookie（12 小时） | 让已打开的页面继续可用 |
+| **静态资源**（`/assets`、favicon、manifest） | 直接放行 | 公开前端代码，不含数据 |
+
+流程：
+
+1. 打开/刷新 → 没有 nav token → 登录页（401）
+2. `POST /__gate` 校验密码（`timingSafeEqual`）→ 种 `dsh-key` + 303 到 `/?s=<一次性 token>`
+3. 该 token 消费掉 → 返回 DSH 页面；地址栏回到干净的 `/`
+4. **刷新 → URL 里没有 token → 立刻回登录页**
+5. 页面内的前端继续跑：`/assets` 放行、`/api` 和 WS 用 `dsh-key` 通行
+
+- **改密码 = 立刻让所有已发 `dsh-key` 失效**（HMAC 的 key 就是密码本身）；
+- 同一 IP 连错 6 次锁 60 秒；**全局限流**：所有 IP 合计连错 8 次整体冷却，60s → 120s → … → 1h；
+- 失败固定加 400ms 尾巴；
+- 可选 IP 白名单 `DSH_PUBLIC_ALLOW="1.2.3.,100.64."`；
+- 未通过时 WebSocket 直接 destroy。
 
 **密码只存在本机**：`%USERPROFILE%\.dsh\.publish-password`（或环境变量 `DSH_PUBLIC_PASSWORD`）。
 本仓库不含任何密码，`src/` 里也没有默认值——没有密码文件时密码门自动关闭。
@@ -76,7 +95,10 @@ powershell -ExecutionPolicy Bypass -File src\start-dsh-public.ps1 -Password '你
 ... -NoPassword
 ```
 
-`gate-test.mjs` 会跑一遍完整流程（未登录 → 错密码 → 对密码 → 带 cookie → 免密 manifest），本地和公网各一轮。
+自测脚本：
+
+- `gate-test2.mjs` —— HTTP 层全流程：未登录 401 → 密码 303+token → 页面 200 → **刷新 401** → token 复用 401 → api 非 401 → 静态放行。
+- `cdp-gate-test2.mjs` —— 真浏览器（headless Edge + CDP）验证「输密码能进」。
 
 ## 三道门，和怎么破
 
